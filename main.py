@@ -1,6 +1,4 @@
 # language: Python 3.11, file: exam_relay.py, target: Windows 10/11
-# OCR -> Gemini text model -> parse "N.abc" -> click-through overlay.
-# Browser keeps focus; overlay never activates. No tab switching, no capture flicker.
 
 import sys, os, re, threading, time, logging
 from pathlib import Path
@@ -9,6 +7,8 @@ import mss
 import pytesseract
 from PIL import Image
 from google import genai
+from groq import Groq
+from openai import OpenAI
 
 from PySide6.QtCore import Qt, QTimer, QRect, QObject, Signal, Slot
 from PySide6.QtGui import QFont, QColor, QPainter, QGuiApplication
@@ -18,12 +18,14 @@ from PySide6.QtWidgets import QApplication, QWidget
 load_dotenv(Path(__file__).with_name(".env"))
 
 CONFIG = {
-    "first_capture_interval_ms": 40000,  # 40 s before the FIRST capture only
-    "capture_interval_ms":       20000,  # 20 s between every subsequent cycle
-    "overlay_show_ms":            3000,  # how long the answer stays on screen
-    "region": None,                      # None = full active window / full screen
+    "first_capture_interval_ms": 40000,
+    "capture_interval_ms":       20000,
+    "overlay_show_ms":            3000,
+    "region": None,
     "ocr_lang": "eng",
-    "model": "gemini-3.5-flash-lite",
+    "gemini_model": "gemini-3.5-flash-lite",
+    "groq_model": "openai/gpt-oss-120b",
+    "cf_model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
     "debug": True,
 }
 # ----------------------------------------
@@ -31,12 +33,8 @@ CONFIG = {
 # ---------- logging ----------
 def setup_logging():
     level = logging.DEBUG if CONFIG["debug"] else logging.INFO
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s | %(levelname)-7s | %(message)s",
-        datefmt="%H:%M:%S",
-        stream=sys.stdout,
-    )
+    logging.basicConfig(level=level, format="%(asctime)s | %(levelname)-7s | %(message)s",
+                        datefmt="%H:%M:%S", stream=sys.stdout)
 
 log = logging.getLogger("exam_relay")
 
@@ -46,8 +44,7 @@ def grab_region(region: dict) -> Image.Image:
     with mss.mss() as sct:
         shot = sct.grab(region)
         im = Image.frombytes("RGB", shot.size, shot.rgb)
-    log.debug("grab_region: %dx%d (full page) in %.1f ms",
-              im.width, im.height, (time.perf_counter() - t0) * 1000)
+    log.debug("grab_region: %dx%d in %.1f ms", im.width, im.height, (time.perf_counter() - t0) * 1000)
     return im
 
 def ocr(im: Image.Image, lang: str) -> str:
@@ -56,13 +53,30 @@ def ocr(im: Image.Image, lang: str) -> str:
     log.debug("ocr: %d chars in %.1f ms", len(text), (time.perf_counter() - t0) * 1000)
     return text
 
-# ---------- Gemini ----------
+# ---------- AI clients ----------
 _api_key = os.getenv("GEMINI_API_KEY")
 if not _api_key:
-    raise SystemExit("GEMINI_API_KEY missing — put it in .env next to the script.")
+    raise SystemExit("GEMINI_API_KEY missing — put it in .env")
+_gemini = genai.Client(api_key=_api_key)
 
-_client = genai.Client(api_key=_api_key)
+_groq_key = os.getenv("GROQ_API_KEY")
+_groq = Groq(api_key=_groq_key) if _groq_key else None
+if not _groq_key:
+    log.warning("GROQ_API_KEY missing — Groq will be skipped")
 
+_cf_account = os.getenv("CF_ACCOUNT_ID")
+_cf_token = os.getenv("CF_API_TOKEN")
+_cf = None
+if _cf_account and _cf_token:
+    _cf = OpenAI(
+        base_url=f"https://api.cloudflare.com/client/v4/accounts/{_cf_account}/ai/v1",
+        api_key=_cf_token,
+    )
+    log.info("Cloudflare Workers AI ready (model=%s)", CONFIG["cf_model"])
+else:
+    log.warning("CF_ACCOUNT_ID or CF_API_TOKEN missing — Cloudflare will be skipped")
+
+# ---------- prompt (same for all three) ----------
 _PROMPT = """You are given the raw OCR text of a single exam page.
 The question is the text that appears at the TOP of the page — treat ONLY that as the question.
 The answer options follow the question as a list (labelled A/B/C/D, 1/2/3/4, or unlabelled).
@@ -70,10 +84,10 @@ The answer options follow the question as a list (labelled A/B/C/D, 1/2/3/4, or 
 First decide the question type:
 - If the question has 2 options (True/False, Yes/No, etc.) → position is 1 or 2 ONLY.
 - If the question is single-answer multiple choice → return exactly ONE position.
-- If the question is multiple-answer (e.g. "select all that apply", checkboxes) → return ALL correct positions.
+- If the question is multiple-answer → return ALL correct positions.
 
 IMPORTANT — how to compute the text snippet for single answers:
-- IGNORE the option label (A, B, C, D, a, b, c, d, 1, 2, 3, 4, or any bullet/letter in front).
+- IGNORE the option label (A, B, C, D, 1, 2, 3, 4, or any bullet/letter in front).
 - Use ONLY the option's actual answer text.
 - Take the first three characters of that answer text.
 - Do NOT include the label letter in the snippet.
@@ -88,7 +102,7 @@ Rules:
 - Never output the label letters (A/B/C/D) anywhere.
 - No explanation. No punctuation beyond the dot / plus signs. Nothing else.
 
-Examples (note the snippet comes from the TEXT, not the label):
+Examples:
 - Options: A. United States  B. Canada  C. Mexico  D. Brazil
   If B is correct → output: 2.Can
 - Options: A. True  B. False
@@ -101,59 +115,105 @@ Examples (note the snippet comes from the TEXT, not the label):
 --- OCR TEXT END ---
 """
 
-def ask_gemini(ocr_text: str) -> str | None:
-    prompt = _PROMPT.format(ocr_text=ocr_text[:6000])
-    log.debug("ask_gemini: sending whole-page OCR (model=%s, prompt=%d chars, ocr=%d chars)",
-              CONFIG["model"], len(prompt), len(ocr_text))
-    t0 = time.perf_counter()
-    try:
-        resp = _client.models.generate_content(model=CONFIG["model"], contents=prompt)
-        text = (resp.text or "").strip()
-        dt = (time.perf_counter() - t0) * 1000
-        log.debug("ask_gemini: raw=%r in %.1f ms", text, dt)
-    except Exception as e:
-        log.error("ask_gemini: error=%r", e)
-        return None
-
-    # --- Single answer: "N.abc" ---
-    m_single = re.match(r"^([1-4])\.(.{1,3})$", text)
-    if m_single:
-        pos, snippet = m_single.group(1), m_single.group(2)
-        # belt-and-braces: strip a leading label if Gemini slipped one in
-        snippet = re.sub(r"^[A-Da-d1-4][\).\:\s]+", "", snippet).strip()
-        snippet = snippet[:3]
+# ---------- parse / validate ----------
+def parse_answer(text: str) -> str | None:
+    text = text.strip()
+    m = re.match(r"^([1-4])\.(.{1,3})$", text)
+    if m:
+        pos, snippet = m.group(1), m.group(2)
+        snippet = re.sub(r"^[A-Da-d1-4][\).\:\s]+", "", snippet).strip()[:3]
         if not snippet:
-            log.warning("ask_gemini: empty snippet after label strip: %r", text)
             return None
-        result = f"{pos}.{snippet}"
-        log.info("ask_gemini: ANSWER (single) = %s", result)
-        return result
-
-    # --- Multiple answers: "2+3+4" ---
+        return f"{pos}.{snippet}"
     if re.match(r"^[1-4](\+[1-4])+$", text):
         positions = sorted({int(p) for p in text.split("+")})
-        result = "+".join(str(p) for p in positions)
-        log.info("ask_gemini: ANSWER (multi) = %s", result)
-        return result
-
-    log.warning("ask_gemini: response didn't match any accepted format: %r", text)
+        return "+".join(str(p) for p in positions)
     return None
+
+# ---------- ask each AI ----------
+def ask_gemini(ocr_text: str) -> str | None:
+    try:
+        resp = _gemini.models.generate_content(
+            model=CONFIG["gemini_model"],
+            contents=_PROMPT.format(ocr_text=ocr_text[:6000]),
+        )
+        raw = (resp.text or "").strip()
+        log.debug("gemini raw=%r", raw)
+        return parse_answer(raw)
+    except Exception as e:
+        log.error("gemini error: %r", e)
+        return None
+
+def ask_groq(ocr_text: str) -> str | None:
+    if not _groq:
+        return None
+    try:
+        resp = _groq.chat.completions.create(
+            model=CONFIG["groq_model"],
+            messages=[{"role": "user", "content": _PROMPT.format(ocr_text=ocr_text[:6000])}],
+            temperature=0.0,
+            max_tokens=600,
+        )
+        raw = (resp.choices[0].message.content or "").strip()
+        log.debug("groq raw=%r", raw)
+        return parse_answer(raw)
+    except Exception as e:
+        log.error("groq error: %r", e)
+        return None
+
+def ask_cloudflare(ocr_text: str) -> str | None:
+    if not _cf:
+        return None
+    try:
+        resp = _cf.chat.completions.create(
+            model=CONFIG["cf_model"],
+            messages=[{"role": "user", "content": _PROMPT.format(ocr_text=ocr_text[:6000])}],
+            temperature=0.0,
+            max_tokens=600,
+        )
+        raw = (resp.choices[0].message.content or "").strip()
+        log.debug("cloudflare raw=%r", raw)
+        return parse_answer(raw)
+    except Exception as e:
+        log.error("cloudflare error: %r", e)
+        return None
+
+# ---------- voting (same hierarchy) ----------
+def vote(gemini_ans: str | None, groq_ans: str | None, cf_ans: str | None) -> str | None:
+    log.info("votes: gemini=%r groq=%r cloudflare=%r", gemini_ans, groq_ans, cf_ans)
+
+    # 1. If either matches Gemini → Gemini's answer wins
+    if gemini_ans:
+        if groq_ans == gemini_ans or cf_ans == gemini_ans:
+            log.info("vote: gemini confirmed by another AI")
+            return gemini_ans
+
+    # 2. If Gemini is empty and the other two agree → use their answer
+    if not gemini_ans and groq_ans and groq_ans == cf_ans:
+        log.info("vote: gemini empty, groq+cloudflare agree")
+        return groq_ans
+
+    # 3. If Groq and Cloudflare agree (regardless of Gemini) → use their answer
+    if groq_ans and cf_ans and groq_ans == cf_ans:
+        log.info("vote: groq+cloudflare agree (gemini=%r)", gemini_ans)
+        return groq_ans
+
+    # 4. Fallback to Gemini
+    log.info("vote: fallback to gemini=%r", gemini_ans)
+    return gemini_ans
 
 # ---------- overlay ----------
 class Overlay(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("exam_relay")
-        self.setWindowFlags(
-            Qt.Tool | Qt.FramelessWindowHint |
-            Qt.WindowStaysOnTopHint | Qt.WindowTransparentForInput |
-            Qt.WindowDoesNotAcceptFocus
-        )
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint |
+                            Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self._text = ""
-        self._font = QFont("Consolas", 9)  # unbold
+        self._font = QFont("Consolas", 9)
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.setInterval(CONFIG["overlay_show_ms"])
@@ -161,12 +221,9 @@ class Overlay(QWidget):
         self._place()
 
     def _place(self):
-        # top-left corner of the primary screen (where Chrome's tabs sit)
         scr = QGuiApplication.primaryScreen().availableGeometry()
         w, h = 95, 28
         self.setGeometry(QRect(scr.left() + 8, scr.top() + 8, w, h))
-        log.debug("overlay placed at top-left: %dx%d at (%d,%d)",
-                  w, h, scr.left() + 8, scr.top() + 8)
 
     def set_text(self, t: str):
         if t != self._text:
@@ -179,7 +236,6 @@ class Overlay(QWidget):
             self._hide_timer.stop()
 
     def clear(self):
-        log.debug("overlay: auto-clear after %d ms", CONFIG["overlay_show_ms"])
         self._text = ""
         self.update()
 
@@ -188,7 +244,6 @@ class Overlay(QWidget):
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        # transparent background — only draw the text
         p.setPen(QColor(0, 0, 0))
         p.setFont(self._font)
         p.drawText(self.rect(), Qt.AlignLeft | Qt.AlignVCenter, self._text)
@@ -196,7 +251,7 @@ class Overlay(QWidget):
 # ---------- relay ----------
 class Relay(QObject):
     hit = Signal(str)
-    _work_done = Signal()   # worker -> main thread (queued, safe)
+    _work_done = Signal()
 
     def __init__(self):
         super().__init__()
@@ -208,22 +263,17 @@ class Relay(QObject):
         self._work_done.connect(self._on_work_done, Qt.QueuedConnection)
 
     def start(self):
-        log.info("relay started — first capture in %d ms, then %d ms between cycles",
-                 CONFIG["first_capture_interval_ms"],
-                 CONFIG["capture_interval_ms"])
+        log.info("relay started — first capture in %d ms", CONFIG["first_capture_interval_ms"])
         self.timer.start(CONFIG["first_capture_interval_ms"])
 
     @Slot()
     def _on_work_done(self):
-        # Runs on the main thread after the worker finishes.
         self._busy = False
-        log.debug("relay: next cycle in %d ms (post-cycle delay)",
-                  CONFIG["capture_interval_ms"])
+        log.debug("relay: next cycle in %d ms", CONFIG["capture_interval_ms"])
         self.timer.start(CONFIG["capture_interval_ms"])
 
     def tick(self):
         if self._busy:
-            log.warning("tick: skipped — still busy")
             return
         self._cycle += 1
         log.info("=== cycle %d START ===", self._cycle)
@@ -235,34 +285,34 @@ class Relay(QObject):
         try:
             region = CONFIG["region"] or self._full_page_region()
             if region is None:
-                log.warning("work: no region found — skipping")
                 self.hit.emit("")
                 return
-            log.debug("work: region=%s (whole page)", region)
 
             im = grab_region(region)
             txt = ocr(im, CONFIG["ocr_lang"])
-            log.debug("work: ocr_first200=%r", txt[:200])
+            log.debug("ocr_first200=%r", txt[:200])
 
             if not txt or len(txt.strip()) < 10:
-                log.warning("work: OCR produced almost nothing — skipping")
+                log.warning("OCR produced almost nothing — skipping")
                 self.hit.emit("")
                 return
 
-            display = ask_gemini(txt)
-            if display is None:
-                log.warning("work: gemini returned nothing")
-                self.hit.emit("")
-                return
+            gemini_ans = ask_gemini(txt)
+            groq_ans = ask_groq(txt)
+            cf_ans = ask_cloudflare(txt)
 
-            log.info("work: display=%r", display)
-            self.hit.emit(display)
+            display = vote(gemini_ans, groq_ans, cf_ans)
+            if display:
+                log.info("display=%r", display)
+                self.hit.emit(display)
+            else:
+                log.warning("all AIs returned nothing")
+                self.hit.emit("")
         except Exception:
-            log.exception("work: unhandled exception")
+            log.exception("unhandled exception")
             self.hit.emit("")
         finally:
-            log.info("=== cycle %d DONE in %.1f ms ===",
-                     self._cycle, (time.perf_counter() - t0) * 1000)
+            log.info("=== cycle %d DONE in %.1f ms ===", self._cycle, (time.perf_counter() - t0) * 1000)
             self._work_done.emit()
 
     @staticmethod
@@ -276,31 +326,16 @@ class Relay(QObject):
                 w = wins[0]
                 top = max(w.top, 0)
                 left = max(w.left, 0)
-                log.debug("full_page: active window %r (%dx%d at %d,%d)",
-                          w.title, w.width, w.height, left, top)
-                return {"top": top, "left": left,
-                        "width": w.width, "height": w.height}
-            log.warning("full_page: no active window — using full monitor")
-        except Exception as e:
-            log.warning("full_page: pygetwindow failed (%r) — using full monitor", e)
-
+                return {"top": top, "left": left, "width": w.width, "height": w.height}
+        except Exception:
+            pass
         with mss.mss() as sct:
             m = sct.monitors[1]
-            log.debug("full_page: full monitor %dx%d at %d,%d",
-                      m["width"], m["height"], m["left"], m["top"])
-            return {"top": m["top"], "left": m["left"],
-                    "width": m["width"], "height": m["height"]}
+            return {"top": m["top"], "left": m["left"], "width": m["width"], "height": m["height"]}
 
 def main():
     setup_logging()
-    log.info("=" * 60)
-    log.info("exam_relay starting")
-    log.info("  model=%s  first_delay=%dms  cycle_delay=%dms  overlay_show=%dms  debug=%s",
-             CONFIG["model"], CONFIG["first_capture_interval_ms"],
-             CONFIG["capture_interval_ms"], CONFIG["overlay_show_ms"],
-             CONFIG["debug"])
-    log.info("  mode: WHOLE PAGE OCR -> Gemini (single / true-false / multi-answer)")
-    log.info("=" * 60)
+    log.info("exam_relay starting (Gemini + Groq + Cloudflare voting)")
 
     app = QApplication(sys.argv)
     overlay = Overlay()

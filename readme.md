@@ -19,6 +19,7 @@ A lightweight Windows tool that reads an exam question from your screen using OC
 - **Git** (for cloning)
 - **Tesseract OCR** (installed via `winget`, see below)
 - **A Gemini API key** — get one free at <https://aistudio.google.com/app/apikey>
+- **Groq + cloudflare API** - to check authecity of answers
 
 ---
 
@@ -79,6 +80,9 @@ copy .env.example .env
 
 ```text
 GEMINI_API_KEY=your_api_key_here
+GROQ_API_KEY=your-api-here
+CF_ACCOUNT_ID=your-id-here
+CF_API_TOKEN=your-tken-here
 ```
 
 
@@ -135,7 +139,7 @@ Each cycle:
 1. Waits for the timer (**40 s** first, **20 s** after each cycle).
 2. Screenshots the entire active window (or the full primary monitor if no window is focused).
 3. Runs Tesseract OCR on the screenshot.
-4. Sends the raw OCR text to Gemini with a prompt that specifies:
+4. Sends the raw OCR text to Gemini + Groq + Cloudflare with a prompt that specifies:
    - The question is at the top of the page.
    - Options follow it (labelled `A/B/C/D`, `1/2/3/4`, or unlabelled).
    - Return `<position>.<first 3 chars>` for single/True-False, or `p1+p2+p3` for multi-select.
